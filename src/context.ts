@@ -1134,27 +1134,36 @@ export class Context extends PathBuilder {
     let inv = this._transform.cloneTransform();
     inv.invert();
 
-    //map dx to dx+dw  from sx to sx+sw
-    function remap(n, a1, a2, b1, b2) {
-      let t = (n - a1) / (a2 - a1);
-      return t * (b2 - b1) + b1;
-    }
-
-    for (let i = dst_bounds.x1; i < dst_bounds.x2; i++) {
-      for (let j = dst_bounds.y1; j < dst_bounds.y2; j++) {
-        let dst_pt = new Point(i, j);
-        let src_pt = inv.transformPoint(dst_pt).round();
-        src_pt = new Point(
-          remap(src_pt.x, dx, dx + dw, sx, sx + sw),
-          remap(src_pt.y, dy, dy + dh, sy, sy + sh),
-        );
-        if (src_bounds.contains(src_pt)) {
+    // Iterate integer device pixels that can overlap the transformed rectangle. The
+    // source-rectangle test below rejects pixel centres outside its fractional edge.
+    const firstX = Math.max(0, Math.floor(dst_bounds.x1));
+    const lastX = Math.min(this._bitmap.width - 1, Math.ceil(dst_bounds.x2) - 1);
+    const firstY = Math.max(0, Math.floor(dst_bounds.y1));
+    const lastY = Math.min(this._bitmap.height - 1, Math.ceil(dst_bounds.y2) - 1);
+    for (let i = firstX; i <= lastX; i++) {
+      for (let j = firstY; j <= lastY; j++) {
+        const dst_pt = new Point(i, j);
+        // Sample the centre of each device pixel. Mapping that centre back through the
+        // current transform keeps the image anchored in the destination's user space, and
+        // mapping the destination rectangle onto the source rectangle avoids the
+        // rounding/remap drift that duplicated or skipped source lines at some scales.
+        const user_pt = inv.transformPoint(new Point(i + 0.5, j + 0.5));
+        const src_x = sx + ((user_pt.x - dx) / dw) * sw;
+        const src_y = sy + ((user_pt.y - dy) / dh) * sh;
+        const src_xi = Math.floor(src_x);
+        const src_yi = Math.floor(src_y);
+        const src_pt = new Point(src_xi, src_yi);
+        if (
+          Number.isFinite(src_x) &&
+          Number.isFinite(src_y) &&
+          src_bounds.contains(new Point(src_x, src_y))
+        ) {
           if (this._layer) {
             if (this._bitmap._isValidCoords(dst_pt.x, dst_pt.y)) {
               this.writeLayer(dst_pt.x, dst_pt.y, bitmap.getPixelRGBA(src_pt.x, src_pt.y));
             }
           } else if (
-            this.pixelInsideClip(dst_pt.x, dst_pt.y) &&
+            this.pixelInsideClip(i, j) &&
             this._bitmap._isValidCoords(dst_pt.x, dst_pt.y)
           ) {
             const new_pixel = bitmap.getPixelRGBA(src_pt.x, src_pt.y);
