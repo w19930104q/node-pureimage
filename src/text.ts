@@ -136,6 +136,50 @@ function findFont(font: Font): RegisteredFont | undefined {
   return _fonts[Object.keys(_fonts)[0]];
 }
 
+/**
+ * The font used for the line's metrics and for every glyph the primary font can
+ * cover, followed by registered fonts that can supply missing characters.
+ */
+type FontChain = {
+  primary: RegisteredFont;
+  sources: RegisteredFont[];
+};
+
+function buildFontChain(primary: RegisteredFont, font: Font): FontChain {
+  const families = font.families ?? [{ name: font.family, quoted: false }];
+  const sources = [primary];
+  const seen = new Set<RegisteredFont>([primary]);
+
+  const add = (candidate: RegisteredFont | undefined) => {
+    if (candidate && candidate.loaded && candidate.font && !seen.has(candidate)) {
+      seen.add(candidate);
+      sources.push(candidate);
+    }
+  };
+
+  // The CSS family list has priority over fonts that were merely registered.
+  for (const family of families) add(_fonts[family.name]);
+  for (const candidate of Object.values(_fonts)) add(candidate);
+
+  return { primary, sources };
+}
+
+function fontHasCharacter(font: RegisteredFont, ch: string): boolean {
+  // opentype.js's CmapEncoding returns 0 for unmapped characters and Font.hasChar()
+  // only checks for null; CFF encoding can return -1. Only a positive glyph index is a
+  // real cmap mapping; glyph 0 is .notdef.
+  const glyphIndex = font.font?.charToGlyphIndex(ch);
+  return typeof glyphIndex === "number" && glyphIndex > 0;
+}
+
+/** Pick the first chain font whose cmap contains the character; otherwise keep the primary's .notdef. */
+function resolveFontSource(chain: FontChain, ch: string): RegisteredFont {
+  for (const source of chain.sources) {
+    if (fontHasCharacter(source, ch)) return source;
+  }
+  return chain.primary;
+}
+
 /** start and end resolved to left or right by the context's direction. */
 function physicalAlign(align: TextAlign, ctx: Context): "left" | "right" | "center" {
   if (align === "left" || align === "right" || align === "center") return align;
@@ -145,41 +189,97 @@ function physicalAlign(align: TextAlign, ctx: Context): "left" | "right" | "cent
 
 const isWordSeparator = (ch: string) => ch === " " || ch === "\u00a0";
 
-/** The glyphs of a text in a font, with their pen positions in px from the start of the text. */
-type Layout = { glyphs: { glyph: opentype.Glyph; x: number }[]; width: number };
+/** A glyph selected from one font in the fallback chain, with its pen position in px. */
+type PlacedGlyph = {
+  source: RegisteredFont;
+  glyph: opentype.Glyph;
+  x: number;
+};
+
+/** A homogeneous run shaped with one resolved font. */
+type TextRun = {
+  source: RegisteredFont;
+  text: string;
+  x: number;
+  width: number;
+  glyphs: PlacedGlyph[];
+};
+
+type TextLayout = {
+  glyphs: PlacedGlyph[];
+  runs: TextRun[];
+  width: number;
+};
+
+type TextSegment = {
+  source: RegisteredFont;
+  text: string;
+};
+
+function shapeTextGlyphs(font: opentype.Font, text: string): opentype.Glyph[] {
+  // @types/opentype.js omits the options parameter, but passing the default render options
+  // explicitly keeps the same shaping path used by the rest of PureImage's text layout.
+  const otFont = font as unknown as {
+    defaultRenderOptions: opentype.RenderOptions;
+    stringToGlyphs(s: string, options?: opentype.RenderOptions): opentype.Glyph[];
+  };
+  return otFont.stringToGlyphs(text, otFont.defaultRenderOptions);
+}
 
 /**
- * Lays out text with the context's letterSpacing and wordSpacing. Without spacing, glyphs come
- * from opentype.js's shaping (so ligatures apply); with spacing, there is one glyph per character.
+ * Lays out text across the resolved font chain. The primary font owns line metrics; fallback
+ * sources only provide glyphs and their advances for characters the primary cmap lacks.
+ *
+ * Without explicit spacing, each homogeneous source segment is shaped by opentype.js (so
+ * ligatures apply inside that segment). With spacing, there is one glyph per character.
  */
-function layoutText(font: opentype.Font, text: string, size: number, ctx: Context): Layout {
-  const scale = size / font.unitsPerEm;
+function layoutText(ctx: Context, text: string, chain: FontChain): TextLayout {
+  const size = ctx._font.size;
   const spacing = ctx._spacingPx();
-  const glyphs: Layout["glyphs"] = [];
-  // advances are summed in font units and scaled once, so widths don't pick up rounding error
-  let units = 0;
-  let extra = 0;
+  const glyphs: PlacedGlyph[] = [];
+  const runs: TextRun[] = [];
+
   if (spacing.letter === 0 && spacing.word === 0) {
-    // pass the render options explicitly: with no options, opentype.js 1.3.4 applies GSUB
-    // features in a way that throws for fonts using lookups it doesn't support (e.g. Lato)
-    // (@types/opentype.js omits the options parameter)
-    const otFont = font as unknown as {
-      defaultRenderOptions: opentype.RenderOptions;
-      stringToGlyphs(s: string, options?: opentype.RenderOptions): opentype.Glyph[];
-    };
-    for (const glyph of otFont.stringToGlyphs(text, otFont.defaultRenderOptions)) {
-      glyphs.push({ glyph, x: units * scale });
-      units += glyph.advanceWidth;
+    const segments: TextSegment[] = [];
+    for (const ch of text) {
+      const source = resolveFontSource(chain, ch);
+      const last = segments[segments.length - 1];
+      if (last && last.source === source) last.text += ch;
+      else segments.push({ source, text: ch });
     }
-    return { glyphs, width: units * scale };
+
+    let pen = 0;
+    for (const segment of segments) {
+      const font = segment.source.font;
+      const scale = size / font.unitsPerEm;
+      const runGlyphs: PlacedGlyph[] = [];
+      // advances are summed in font units and scaled once per run, so widths avoid
+      // per-glyph rounding while different fallback fonts keep their own unitsPerEm.
+      let units = 0;
+      for (const glyph of shapeTextGlyphs(font, segment.text)) {
+        const placed: PlacedGlyph = { source: segment.source, glyph, x: pen + units * scale };
+        runGlyphs.push(placed);
+        glyphs.push(placed);
+        units += glyph.advanceWidth;
+      }
+      const width = units * scale;
+      runs.push({ source: segment.source, text: segment.text, x: pen, width, glyphs: runGlyphs });
+      pen += width;
+    }
+    return { glyphs, runs, width: pen };
   }
+
+  let advance = 0;
+  let extra = 0;
   for (const ch of text) {
-    const glyph = font.charToGlyph(ch);
-    glyphs.push({ glyph, x: units * scale + extra });
-    units += glyph.advanceWidth;
+    const source = resolveFontSource(chain, ch);
+    const scale = size / source.font.unitsPerEm;
+    const glyph = source.font.charToGlyph(ch);
+    glyphs.push({ source, glyph, x: advance + extra });
+    advance += glyph.advanceWidth * scale;
     extra += spacing.letter + (isWordSeparator(ch) ? spacing.word : 0);
   }
-  return { glyphs, width: units * scale + extra };
+  return { glyphs, runs, width: advance + extra };
 }
 
 /** Text width when no font is available: half an em per character, plus spacing. */
@@ -219,7 +319,8 @@ export function processTextPath(
   }
   text = prepareText(text);
   const size = ctx._font.size;
-  const layout = layoutText(font.font, text, size, ctx);
+  const chain = buildFontChain(font, ctx._font);
+  const layout = layoutText(ctx, text, chain);
   const scaleX = maxWidth !== undefined && layout.width > maxWidth ? maxWidth / layout.width : 1;
   const drawnWidth = layout.width * scaleX;
   // move from the alignment point to the start of the text on the alphabetic baseline
@@ -229,8 +330,15 @@ export function processTextPath(
   y = y + baselineCoordinate(fontMetrics(font, size), vAlign);
   // glyph outlines are laid out from x = 0, then squeezed to fit maxWidth
   const commands: opentype.PathCommand[] = [];
-  if (ctx._spacingPx().letter === 0 && ctx._spacingPx().word === 0) {
-    commands.push(...font.font.getPath(text, 0, y, size).commands);
+  const spacing = ctx._spacingPx();
+  if (spacing.letter === 0 && spacing.word === 0) {
+    for (const run of layout.runs) {
+      commands.push(
+        ...run.source.font
+          .getPath(run.text, run.x, y, size, run.source.font.defaultRenderOptions)
+          .commands,
+      );
+    }
   } else {
     for (const g of layout.glyphs) commands.push(...g.glyph.getPath(g.x, y, size).commands);
   }
@@ -415,7 +523,8 @@ export function measureText(
     warnOnce(`can't measure text: font "${ctx._font.family}" is not registered and loaded`);
     return fallbackMetrics(fallbackWidth(text, size, ctx), size, physicalAlign(ctx.textAlign, ctx));
   }
-  const layout = layoutText(font.font, text, size, ctx);
+  const chain = buildFontChain(font, ctx._font);
+  const layout = layoutText(ctx, text, chain);
   const width = layout.width;
 
   const m = fontMetrics(font, size);
@@ -431,7 +540,8 @@ export function measureText(
   let first = true;
   // whitespace without a glyph in this font is blank, as with a fallback font
   const inkText = text.replace(/\s/g, " ");
-  for (const g of layoutText(font.font, inkText, size, ctx).glyphs) {
+  const inkLayout = layoutText(ctx, inkText, chain);
+  for (const g of inkLayout.glyphs) {
     const box = g.glyph.getPath(g.x, 0, size).getBoundingBox();
     if (box.x1 === 0 && box.x2 === 0 && box.y1 === 0 && box.y2 === 0) continue;
     if (first) ({ x1, y1, x2, y2 } = box);
